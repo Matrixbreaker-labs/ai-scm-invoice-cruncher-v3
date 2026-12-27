@@ -1,0 +1,127 @@
+{
+  "name": "SCM Invoice Cruncher v3.2 - Guarded Sheet Sync",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "scm-invoices",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-scm-invoices",
+      "name": "Webhook (SCM Invoices)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst headers = item.headers || {};\nconst body = item.body || item;\nconst expectedSecret = process.env.SCM_WEBHOOK_SECRET || '';\nconst incomingSecret = headers['x-webhook-secret'] || headers['X-Webhook-Secret'] || '';\n\nif (expectedSecret && incomingSecret !== expectedSecret) {\n  throw new Error('Unauthorized: Invalid X-Webhook-Secret');\n}\n\nconst inv = body.invoice || {};\nconst idemKey = String(body.idempotency_key || inv['Idempotency Key'] || '').trim();\nif (!idemKey) {\n  throw new Error('Missing Idempotency Key');\n}\n\nconst rawBarcodes = Array.isArray(body.barcodes)\n  ? body.barcodes\n  : String(inv['Barcodes'] || '')\n      .split('|')\n      .map((s) => s.trim())\n      .filter((s) => s && s.toLowerCase() !== 'none');\n\nconst barcodeValues = rawBarcodes.map((b) =>\n  typeof b === 'string' ? b : `${b.type || 'CODE'}:${b.value || ''}`\n);\n\nconst lineItems = Array.isArray(body.line_items) ? body.line_items : [];\n\nreturn [\n  {\n    json: {\n      idempotency_key: idemKey,\n      batch_id: String(body.batch_id || inv['Batch ID'] || ''),\n      version: String(body.version || '3.2'),\n      invoice_number: String(inv['Invoice Number'] || ''),\n      vendor_name: String(inv['Vendor Name'] || ''),\n      invoice_date: String(inv['Invoice Date'] || ''),\n      container_id: String(inv['Container ID'] || 'N/A'),\n      port_of_discharge: String(inv['Port of Discharge'] || 'N/A'),\n      barcodes_raw: barcodeValues.join(' | '),\n      barcodes: barcodeValues,\n      has_barcode_mismatch: String(inv['Flags'] || '').includes('BARCODE_MISMATCH'),\n      currency: String(inv['Currency'] || 'USD'),\n      fx_rate_to_usd: Number(inv['FX Rate to USD'] || 1),\n      original_total: Number(inv['Original Total'] || 0),\n      subtotal_usd: Number(inv['Subtotal (USD)'] || 0),\n      tax_usd: Number(inv['Tax (USD)'] || 0),\n      items_sum_usd: Number(inv['Items Sum (USD)'] || 0),\n      total_amount_usd: Number(inv['Total Amount (USD)'] || 0),\n      status: String(inv['Status'] || ''),\n      flags: String(inv['Flags'] || ''),\n      audit_note: String(inv['Audit Note'] || ''),\n      synced_at: new Date().toISOString(),\n      line_items: lineItems\n    }\n  }\n];"
+      },
+      "id": "code-validate-payload",
+      "name": "Validate Secret & Normalize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "invoices_summary",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "matchingColumns": [
+            "idempotency_key"
+          ],
+          "value": {
+            "idempotency_key": "={{ $json.idempotency_key }}",
+            "batch_id": "={{ $json.batch_id }}",
+            "invoice_number": "={{ $json.invoice_number }}",
+            "vendor_name": "={{ $json.vendor_name }}",
+            "invoice_date": "={{ $json.invoice_date }}",
+            "container_id": "={{ $json.container_id }}",
+            "port_of_discharge": "={{ $json.port_of_discharge }}",
+            "barcodes_raw": "={{ $json.barcodes_raw }}",
+            "has_barcode_mismatch": "={{ $json.has_barcode_mismatch }}",
+            "currency": "={{ $json.currency }}",
+            "fx_rate_to_usd": "={{ $json.fx_rate_to_usd }}",
+            "original_total": "={{ $json.original_total }}",
+            "subtotal_usd": "={{ $json.subtotal_usd }}",
+            "tax_usd": "={{ $json.tax_usd }}",
+            "items_sum_usd": "={{ $json.items_sum_usd }}",
+            "total_amount_usd": "={{ $json.total_amount_usd }}",
+            "status": "={{ $json.status }}",
+            "flags": "={{ $json.flags }}",
+            "audit_note": "={{ $json.audit_note }}",
+            "synced_at": "={{ $json.synced_at }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "sheets-upsert-summary",
+      "name": "Upsert invoices_summary",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [740, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, idempotency_key: $('Validate Secret & Normalize').first().json.idempotency_key, batch_id: $('Validate Secret & Normalize').first().json.batch_id } }}",
+        "options": {}
+      },
+      "id": "respond-ok",
+      "name": "Respond OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [990, 300]
+    }
+  ],
+  "connections": {
+    "Webhook (SCM Invoices)": {
+      "main": [
+        [
+          {
+            "node": "Validate Secret & Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Secret & Normalize": {
+      "main": [
+        [
+          {
+            "node": "Upsert invoices_summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert invoices_summary": {
+      "main": [
+        [
+          {
+            "node": "Respond OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "errorWorkflow": "SCM Invoice Error Handler"
+  }
+}

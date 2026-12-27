@@ -1,0 +1,78 @@
+{
+  "name": "SCM Invoice Error Handler",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "error-trigger-node",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json || {};\nconst wf = raw.workflow || {};\nconst exec = raw.execution || {};\nconst trig = raw.trigger || {};\n\nconst workflowName = wf.name || 'unknown workflow (trigger error)';\nconst lastNode = exec.lastNodeExecuted || trig.error?.node?.name || 'Trigger / Unknown';\nconst errorMsg = exec.error?.message || trig.error?.message || raw.message || 'Unknown error';\nconst executionUrl = exec.url || 'no run created';\nconst batchId = raw.batch_id || exec.customData?.batch_id || 'N/A';\nconst invoiceNumber = raw.invoice_number || 'N/A';\nconst fileName = raw.file_name || 'N/A';\n\nconst alertText = [\n  '*SCM Invoice n8n Sync Failed*',\n  `• Workflow: ${workflowName}`,\n  `• Failed Node: ${lastNode}`,\n  `• Batch ID: ${batchId}`,\n  `• Invoice / File: ${invoiceNumber} / ${fileName}`,\n  `• Error: ${errorMsg}`,\n  `• Execution: ${executionUrl}`\n].join('\\n');\n\nreturn [\n  {\n    json: {\n      timestamp: new Date().toISOString(),\n      workflow_name: workflowName,\n      last_node: lastNode,\n      batch_id: batchId,\n      invoice_number: invoiceNumber,\n      file_name: fileName,\n      error_message: String(errorMsg).slice(0, 500),\n      execution_url: executionUrl,\n      alert_text: alertText\n    }\n  }\n];"
+      },
+      "id": "format-error-payload",
+      "name": "Format Error Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "authentication": "webhook",
+        "text": "={{ $json.alert_text }}",
+        "options": {}
+      },
+      "id": "slack-error-alert",
+      "name": "Slack Error Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [740, 200]
+    },
+    {
+      "parameters": {
+        "fromEmail": "alerts@yourdomain.com",
+        "toEmail": "finance-ops@yourdomain.com",
+        "subject": "=[ALERT] n8n SCM Sync Failed: {{ $json.invoice_number }}",
+        "text": "={{ $json.alert_text }}",
+        "options": {}
+      },
+      "id": "email-error-alert",
+      "name": "Email Error Alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [740, 400]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Format Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Error Alert": {
+      "main": [
+        [
+          {
+            "node": "Slack Error Alert",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
