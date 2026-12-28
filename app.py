@@ -81,7 +81,7 @@ def extract_invoice_with_gemini(api_key: str, pdf_bytes: bytes, filename: str) -
         f"Filename context: {filename}"
     )
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=[
             types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
             prompt,
