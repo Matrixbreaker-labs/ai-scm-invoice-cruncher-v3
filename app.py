@@ -4,7 +4,7 @@ import os
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import pandas as pd
 import requests
@@ -12,14 +12,39 @@ import streamlit as st
 from google import genai
 from google.genai import types
 from openpyxl import Workbook
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 st.set_page_config(page_title="SCM Invoice Cruncher v3.2", layout="wide")
+
+
+def _clean_number(value: Any, default: float) -> float:
+    if value is None or value == "":
+        return default
+    if isinstance(value, (int, float)):
+        val = float(value)
+        return default if pd.isna(val) else val
+    cleaned = re.sub(r"[^0-9.\-]", "", str(value))
+    if not cleaned or cleaned in {".", "-", "-."}:
+        return default
+    try:
+        return float(cleaned)
+    except ValueError:
+        return default
 
 
 class LineItem(BaseModel):
     description: str = Field(default="Line Item")
     amount_usd: float = Field(default=0.0)
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _coerce_desc(cls, v: Any) -> str:
+        return "Line Item" if v is None or str(v).strip() == "" else str(v).strip()
+
+    @field_validator("amount_usd", mode="before")
+    @classmethod
+    def _coerce_item_amount(cls, v: Any) -> float:
+        return _clean_number(v, 0.0)
 
 
 class InvoiceExtraction(BaseModel):
@@ -36,8 +61,39 @@ class InvoiceExtraction(BaseModel):
     total_amount_usd: float = Field(default=0.0)
     line_items: List[LineItem] = Field(default_factory=list)
 
+    @field_validator("invoice_number", "vendor_name", mode="before")
+    @classmethod
+    def _coerce_required_str(cls, v: Any) -> str:
+        return "UNKNOWN" if v is None or str(v).strip() == "" else str(v).strip()
 
-def safe_excel_cell(value):
+    @field_validator("invoice_date", mode="before")
+    @classmethod
+    def _coerce_date(cls, v: Any) -> str:
+        return "" if v is None else str(v).strip()
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _coerce_currency(cls, v: Any) -> str:
+        return "USD" if v is None or str(v).strip() == "" else str(v).strip().upper()
+
+    @field_validator("fx_rate_to_usd", mode="before")
+    @classmethod
+    def _coerce_fx(cls, v: Any) -> float:
+        val = _clean_number(v, 1.0)
+        return 1.0 if val <= 0 else val
+
+    @field_validator("original_total", "subtotal_usd", "tax_usd", "total_amount_usd", mode="before")
+    @classmethod
+    def _coerce_money(cls, v: Any) -> float:
+        return _clean_number(v, 0.0)
+
+    @field_validator("line_items", mode="before")
+    @classmethod
+    def _coerce_items(cls, v: Any) -> List[Any]:
+        return [] if not isinstance(v, list) else v
+
+
+def safe_excel_cell(value: Any) -> Any:
     if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
         return "'" + value
     return value
@@ -47,7 +103,7 @@ def extract_json_block(text: str) -> dict:
     cleaned = re.sub(r"```(?:json)?|```", "", text or "", flags=re.IGNORECASE).strip()
     match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
     raw_json = match.group(0) if match else cleaned
-    return json.loads(raw_json)
+    return json.loads(raw_json) if raw_json else {}
 
 
 def build_xlsx_bytes(summary_df: pd.DataFrame, items_df: pd.DataFrame) -> bytes:
@@ -55,14 +111,12 @@ def build_xlsx_bytes(summary_df: pd.DataFrame, items_df: pd.DataFrame) -> bytes:
     ws_sum = wb.active
     ws_sum.title = "invoices_summary"
 
-    sum_cols = list(summary_df.columns)
-    ws_sum.append(sum_cols)
+    ws_sum.append(list(summary_df.columns))
     for row in summary_df.itertuples(index=False):
         ws_sum.append([safe_excel_cell(v) for v in row])
 
     ws_items = wb.create_sheet("invoice_line_items")
-    item_cols = list(items_df.columns)
-    ws_items.append(item_cols)
+    ws_items.append(list(items_df.columns))
     for row in items_df.itertuples(index=False):
         ws_items.append([safe_excel_cell(v) for v in row])
 
@@ -71,17 +125,30 @@ def build_xlsx_bytes(summary_df: pd.DataFrame, items_df: pd.DataFrame) -> bytes:
     return buf.getvalue()
 
 
+def get_secret_or_env(key: str, default: str = "") -> str:
+    env_val = os.getenv(key)
+    if env_val:
+        return env_val.strip()
+    try:
+        secret_val = st.secrets.get(key, default)
+        return str(secret_val).strip() if secret_val is not None else default
+    except Exception:
+        return default
+
+
 def extract_invoice_with_gemini(api_key: str, pdf_bytes: bytes, filename: str) -> InvoiceExtraction:
+    model_name = get_secret_or_env("GEMINI_MODEL", "gemini-3.5-flash-lite")
     client = genai.Client(api_key=api_key)
     prompt = (
         "Extract logistics invoice fields as strictly valid JSON with keys: "
         "invoice_number, vendor_name, invoice_date, container_number, port_of_discharge, "
         "currency, fx_rate_to_usd, original_total, subtotal_usd, tax_usd, total_amount_usd, "
         "line_items (array of {description, amount_usd}). "
+        "Never use null for numeric fields; use 0.0 if missing, and 1.0 for fx_rate_to_usd if missing. "
         f"Filename context: {filename}"
     )
     response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model=model_name,
         contents=[
             types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
             prompt,
@@ -94,11 +161,15 @@ def extract_invoice_with_gemini(api_key: str, pdf_bytes: bytes, filename: str) -
 st.title("AI-Powered SCM Invoice Cruncher v3.2")
 st.caption("PDF Extraction → Audit Review → Excel Export → n8n Guarded Sync")
 
-api_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
-webhook_url = os.getenv("N8N_WEBHOOK_URL") or st.secrets.get("N8N_WEBHOOK_URL", "")
-webhook_secret = os.getenv("N8N_WEBHOOK_SECRET") or st.secrets.get("N8N_WEBHOOK_SECRET", "")
+api_key = get_secret_or_env("GEMINI_API_KEY", "")
+webhook_url = get_secret_or_env("N8N_WEBHOOK_URL", "")
+webhook_secret = get_secret_or_env("N8N_WEBHOOK_SECRET", "")
 
-uploaded_files = st.file_uploader("Upload logistics invoice PDFs", type=["pdf"], accept_multiple_files=True)
+uploaded_files = st.file_uploader(
+    "Upload logistics invoice PDFs",
+    type=["pdf"],
+    accept_multiple_files=True,
+)
 
 if "batch_id" not in st.session_state:
     st.session_state.batch_id = f"BATCH-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
@@ -168,13 +239,15 @@ if st.button("Process PDFs", type="primary", disabled=not uploaded_files):
             serialized_items = [x.model_dump() for x in inv.line_items]
             items_map[idem_key] = serialized_items
             for idx, it in enumerate(serialized_items, start=1):
-                item_rows.append({
-                    "Idempotency Key": idem_key,
-                    "Batch ID": batch_id,
-                    "Line No": idx,
-                    "Description": it["description"],
-                    "Amount (USD)": float(it["amount_usd"]),
-                })
+                item_rows.append(
+                    {
+                        "Idempotency Key": idem_key,
+                        "Batch ID": batch_id,
+                        "Line No": idx,
+                        "Description": it["description"],
+                        "Amount (USD)": float(it["amount_usd"]),
+                    }
+                )
         except Exception as exc:
             st.error(f"Failed {f.name}: {exc}")
 
@@ -194,7 +267,7 @@ if not summary_df.empty:
 
     edited_df = st.data_editor(
         summary_df,
-        use_container_width=True,
+        width="stretch",
         num_rows="fixed",
         disabled=["Idempotency Key", "Batch ID", "File Name", "Items Sum (USD)", "Synced At"],
     )
@@ -202,7 +275,10 @@ if not summary_df.empty:
 
     col_dl, col_sync = st.columns(2)
     with col_dl:
-        xlsx_bytes = build_xlsx_bytes(edited_df, items_df if not items_df.empty else pd.DataFrame(columns=["Idempotency Key"]))
+        xlsx_bytes = build_xlsx_bytes(
+            edited_df,
+            items_df if not items_df.empty else pd.DataFrame(columns=["Idempotency Key"]),
+        )
         st.download_button(
             "Download .xlsx Report",
             data=xlsx_bytes,
